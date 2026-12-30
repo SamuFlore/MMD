@@ -19,7 +19,7 @@ lib64/
 parts/
 sdist/
 var/
-data/
+/data/
 wheels/
 pip-wheel-metadata/
 share/python-wheels/
@@ -208,9 +208,11 @@ calibration_*.npy
 args.yaml
 results.csv
 
-# Local dataset caches
+# Local dataset caches & generated splits / submissions
 *.cache
+results.zip
 /ultralytics/cfg/datasets/splits/
+/ultralytics/cfg/datasets/splits_5fold/
 
 # Windows metadata
 Thumbs.db

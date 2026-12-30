@@ -1,4 +1,6 @@
-# Multimodal YOLO11
+# Multimodal YOLO11 / YOLO26 / RT-DETR (RGB + IR + Depth)
+
+> **团队开发与复现指南**：查看 [docs/TEAM_HANDOFF.md](docs/TEAM_HANDOFF.md) 获取完整的 `BiCMGFuse-v2` 架构说明、零泄漏 5 折划分、训练/消融/WBF 推理命令、实验记录（`Test1000` 官方榜 **`0.582`**）以及后续冲分路线图。
 
 This project performs object detection using RGB, infrared, and depth images. Data, model, and output paths are relative to the project root.
 
