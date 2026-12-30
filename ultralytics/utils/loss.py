@@ -112,7 +112,31 @@ class BboxLoss(nn.Module):
     def __init__(self, reg_max: int = 16):
         """Initialize the BboxLoss module with regularization maximum and DFL settings."""
         super().__init__()
+        import os
+
         self.dfl_loss = DFLoss(reg_max) if reg_max > 1 else None
+        self.nwd_weight = float(os.environ.get("MMD_NWD_WEIGHT", "0.0"))
+        self.nwd_c = float(os.environ.get("MMD_NWD_C", "12.8"))
+
+    @staticmethod
+    def _nwd_similarity(pred_xyxy: torch.Tensor, target_xyxy: torch.Tensor, c_const: float = 20.0) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute FP32-safe Normalized Wasserstein Distance (NWD) similarity and target box scale."""
+        pred_f = pred_xyxy.float()
+        target_f = target_xyxy.float()
+        p_cx = (pred_f[:, 0] + pred_f[:, 2]) * 0.5
+        p_cy = (pred_f[:, 1] + pred_f[:, 3]) * 0.5
+        p_w = (pred_f[:, 2] - pred_f[:, 0]).clamp(min=1e-4)
+        p_h = (pred_f[:, 3] - pred_f[:, 1]).clamp(min=1e-4)
+
+        t_cx = (target_f[:, 0] + target_f[:, 2]) * 0.5
+        t_cy = (target_f[:, 1] + target_f[:, 3]) * 0.5
+        t_w = (target_f[:, 2] - target_f[:, 0]).clamp(min=1e-4)
+        t_h = (target_f[:, 3] - target_f[:, 1]).clamp(min=1e-4)
+
+        w2_sq = (p_cx - t_cx).pow(2) + (p_cy - t_cy).pow(2) + ((p_w - t_w).pow(2) + (p_h - t_h).pow(2)) * 0.25
+        nwd = torch.exp(-torch.sqrt(w2_sq + 1e-7) / c_const).unsqueeze(-1)
+        t_size = torch.sqrt((t_w * t_h).clamp(min=1.0)).unsqueeze(-1)
+        return nwd, t_size
 
     def forward(
         self,
@@ -126,10 +150,21 @@ class BboxLoss(nn.Module):
         imgsz: torch.Tensor,
         stride: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute IoU and DFL losses for bounding boxes."""
+        """Compute IoU (optionally blended with size-gated NWD for tiny objects) and DFL losses."""
         weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
-        iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, CIoU=True)
-        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+        p_fg = pred_bboxes[fg_mask]
+        t_fg = target_bboxes[fg_mask]
+        iou = bbox_iou(p_fg, t_fg, xywh=False, CIoU=True)
+        if self.nwd_weight > 0.0:
+            s_fg = stride.expand(pred_bboxes.shape[0], -1, -1)[fg_mask]
+            nwd, t_size = self._nwd_similarity(p_fg.float() * s_fg.float(), t_fg.float() * s_fg.float(), c_const=self.nwd_c)
+            # Smoothly focus NWD on tiny/small objects (<=48px) while preserving pure CIoU for large objects
+            small_gate = 1.0 / (1.0 + (t_size / 48.0).pow(2))
+            w_eff = (self.nwd_weight * small_gate).to(dtype=iou.dtype)
+            loss_box_elem = (1.0 - w_eff) * (1.0 - iou) + w_eff * (1.0 - nwd.to(dtype=iou.dtype))
+        else:
+            loss_box_elem = 1.0 - iou
+        loss_iou = (loss_box_elem * weight).sum() / target_scores_sum
 
         # DFL loss
         if self.dfl_loss:

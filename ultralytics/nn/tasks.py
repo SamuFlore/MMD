@@ -75,6 +75,7 @@ from ultralytics.nn.modules import (
 )
 
 from ultralytics.nn.modules.block import ThreeModalFusion
+from ultralytics.nn.modules.multimodal import AuxModalStem, BiCMGFuse, CMGFuse, ModalInput, ModalSlice
 
 from ultralytics.utils import DEFAULT_CFG_DICT, LOGGER, WINDOWS, YAML, colorstr, emojis
 from ultralytics.utils.checks import check_requirements, check_suffix, check_yaml
@@ -1612,6 +1613,7 @@ def parse_model(d, ch, verbose=True):
             C2fCIB,
             A2C2f,
             ThreeModalFusion,
+            AuxModalStem,
         }
     )
     repeat_modules = frozenset(  # modules with 'repeat' arguments
@@ -1680,6 +1682,12 @@ def parse_model(d, ch, verbose=True):
             c2 = args[1] if args[3] else args[1] * 4
         elif m is torch.nn.BatchNorm2d:
             args = [ch[f]]
+        elif m is ModalSlice:
+            c2 = int(args[1]) - int(args[0])
+        elif m in (CMGFuse, BiCMGFuse):
+            c_rgb, c_aux = ch[f[0]], ch[f[1]]
+            c2 = c_rgb
+            args = [c_rgb, c_aux, *args]
         elif m is Concat:
             c2 = sum(ch[x] for x in f)
         elif m in frozenset(

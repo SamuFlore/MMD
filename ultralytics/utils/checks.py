@@ -888,12 +888,15 @@ def check_amp(model):
     im = ASSETS / "bus.jpg"  # image to check
     LOGGER.info(f"{prefix}running Automatic Mixed Precision (AMP) checks...")
     warning_msg = "Setting 'amp=True'. If you experience zero-mAP or NaN losses you can disable AMP with amp=False."
+    if not im.is_file():
+        LOGGER.warning(f"{prefix}checks skipped. Local check asset not found ({im}). {warning_msg}")
+        return True
     try:
         from ultralytics import YOLO
 
         assert amp_allclose(YOLO("yolo26n.pt"), im)
         LOGGER.info(f"{prefix}checks passed ✅")
-    except ConnectionError:
+    except (ConnectionError, FileNotFoundError):
         LOGGER.warning(f"{prefix}checks skipped. Offline and unable to download YOLO26n for AMP checks. {warning_msg}")
     except (AttributeError, ModuleNotFoundError):
         LOGGER.warning(

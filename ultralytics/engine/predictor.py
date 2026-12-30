@@ -164,7 +164,11 @@ class BasePredictor:
                 raise ValueError(f"Expected {self.model.ch} input channels, received {im.shape[-1]}.")
             if im.shape[-1] == 3:
                 im = im[..., ::-1]  # BGR to RGB
-            im = im.transpose((0, 3, 1, 2))  # BHWC to BCHW, (n, 3, h, w)
+            elif im.shape[-1] == 9:
+                im = im.copy()
+                im[..., 0:3] = im[..., 2::-1]  # Visible BGR -> RGB
+                im[..., 3:6] = im[..., 5:2:-1]  # Infrared BGR -> RGB
+            im = im.transpose((0, 3, 1, 2))  # BHWC to BCHW, (n, c, h, w)
             im = np.ascontiguousarray(im)  # contiguous
             im = torch.from_numpy(im)
 

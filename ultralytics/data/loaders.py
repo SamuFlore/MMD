@@ -478,11 +478,12 @@ class LoadImagesAndVideos:
 
 # new add for rgbdt
 class Load3ModalImages:
-    """Inference loader that concatenates RGB, infrared, and depth into seven channels."""
+    """Inference loader that concatenates RGB, infrared, and depth into 7 or 9 channels."""
 
-    def __init__(self, path, vid_stride=1, batch=1):
+    def __init__(self, path, vid_stride=1, batch=1, channels: int = 7):
         if batch < 1:
             raise ValueError("Prediction batch size must be positive.")
+        self.channels = int(channels)
         files = []
         sources = path if isinstance(path, (list, tuple)) else [path]
         for source in sources:
@@ -514,7 +515,7 @@ class Load3ModalImages:
 
     def _read_and_concat_3modal(self, f_vis: str) -> np.ndarray:
         """Read the three aligned modalities using the shared loader."""
-        return read_three_modal_image(f_vis)
+        return read_three_modal_image(f_vis, channels=self.channels)
 
     def __iter__(self):
         self.count = 0

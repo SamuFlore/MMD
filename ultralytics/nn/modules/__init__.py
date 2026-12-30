@@ -93,6 +93,7 @@ from .head import (
     YOLOESegment26,
     v10Detect,
 )
+from .multimodal import AuxModalStem, BiCMGFuse, CMGFuse, ModalInput, ModalSlice
 from .transformer import (
     AIFI,
     MLP,
@@ -186,5 +187,10 @@ __all__ = (
     "YOLOEDetect",
     "YOLOESegment",
     "YOLOESegment26",
+    "AuxModalStem",
+    "BiCMGFuse",
+    "CMGFuse",
+    "ModalInput",
+    "ModalSlice",
     "v10Detect",
 )

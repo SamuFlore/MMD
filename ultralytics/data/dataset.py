@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
+import random
 from collections import defaultdict
 from itertools import repeat
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from typing import Any
-import math
 
 import cv2
 import numpy as np
@@ -311,27 +312,71 @@ class YOLODataset(BaseDataset):
 
 
 class YOLO3ModalDataset(YOLODataset):
-    """YOLO dataset that loads RGB, infrared, and depth images as seven channels."""
+    """YOLO dataset that loads aligned RGB, infrared, and depth images as 7 or 9 channels."""
 
     def __init__(self, *args, data: dict | None = None, task: str = "detect", **kwargs):
-        data = {} if data is None else data
-        data["channels"] = 7
+        data = {} if data is None else dict(data)
+        self.modal_channels = int(data.get("channels", 7))
+        if self.modal_channels not in (7, 9):
+            self.modal_channels = 7
+        data["channels"] = self.modal_channels
+        self._rfs_indices: list[int] | None = None
         super().__init__(*args, data=data, task=task, **kwargs)
+        # Enable Repeat Factor Sampling for long-tail classes on 9-channel training datasets
+        if self.augment and self.modal_channels == 9:
+            import os
+            from ultralytics.data.multimodal_aug import compute_rfs_indices
+
+            max_rep = int(os.environ.get("MMD_RFS_MAX", "4"))
+            if max_rep > 1:
+                rfs = compute_rfs_indices(self.labels, threshold=0.06, max_repeat=max_rep)
+                if len(rfs) > self.ni:
+                    self._rfs_indices = rfs
+
+    def __len__(self) -> int:
+        return len(self._rfs_indices) if self._rfs_indices is not None else len(self.labels)
+
+    def get_image_and_label(self, index: int) -> dict[str, Any]:
+        real_idx = self._rfs_indices[index] if self._rfs_indices is not None else index
+        return super().get_image_and_label(real_idx)
+
+    def check_cache_ram(self, safety_margin: float = 0.5) -> bool:
+        """Estimate RAM needed accounting for 7- or 9-channel multimodal arrays."""
+        b, gb = 0, 1 << 30
+        n = min(self.ni, 30)
+        ch_scale = self.modal_channels / 3.0
+        for _ in range(n):
+            im = cv2.imread(random.choice(self.im_files))
+            if im is None:
+                continue
+            ratio = self.imgsz / max(im.shape[0], im.shape[1])
+            b += im.nbytes * ch_scale * (ratio**2)
+        mem_required = b * self.ni / max(1, n) * (1 + safety_margin)
+        mem = __import__("psutil").virtual_memory()
+        if mem_required > mem.available:
+            self.cache = None
+            LOGGER.warning(
+                f"{self.prefix}{mem_required / gb:.1f}GB RAM required to cache {self.modal_channels}-ch images "
+                f"with {int(safety_margin * 100)}% safety margin but only "
+                f"{mem.available / gb:.1f}/{mem.total / gb:.1f}GB available, not caching images"
+            )
+            return False
+        return True
 
     def _read_and_concat_3modal(self, f_vis: str) -> np.ndarray:
         """Read the three aligned modalities using the shared loader."""
-        return read_three_modal_image(f_vis)
+        return read_three_modal_image(f_vis, channels=self.modal_channels)
 
     def load_image(self, i: int, rect_mode: bool = True) -> tuple[np.ndarray, tuple[int, int], tuple[int, int]]:
-        """Load one seven-channel multimodal image, using the cache when available."""
+        """Load one 7- or 9-channel multimodal image, using the cache when available."""
         im, f, fn = self.ims[i], self.im_files[i], self.npy_files[i]
 
         if im is None:
             if fn.exists():
                 try:
                     im = np.load(fn)
-                    if im.ndim != 3 or im.shape[2] != 7 or im.dtype != np.uint8:
-                        raise ValueError("Expected a uint8 seven-channel image cache.")
+                    if im.ndim != 3 or im.shape[2] != self.modal_channels or im.dtype != np.uint8:
+                        raise ValueError(f"Expected a uint8 {self.modal_channels}-channel image cache.")
                 except Exception as e:
                     print(f"Warning: removing corrupted cache {fn}: {e}")
                     Path(fn).unlink(missing_ok=True)
@@ -364,12 +409,12 @@ class YOLO3ModalDataset(YOLODataset):
         return self.ims[i], self.im_hw0[i], self.im_hw[i]
 
     def cache_images_to_disk(self, i: int) -> None:
-        """Cache the concatenated seven-channel array on disk."""
+        """Cache the concatenated multimodal array on disk."""
         f = self.npy_files[i]
         if f.exists():
             try:
                 cached = np.load(f, allow_pickle=False)
-                if cached.ndim == 3 and cached.shape[2] == 7 and cached.dtype == np.uint8:
+                if cached.ndim == 3 and cached.shape[2] == self.modal_channels and cached.dtype == np.uint8:
                     return
             except (OSError, ValueError, EOFError):
                 pass
@@ -377,11 +422,38 @@ class YOLO3ModalDataset(YOLODataset):
 
     def build_transforms(self, hyp: dict | None = None) -> Compose:
         if self.augment:
-            hyp.hsv_h = hyp.hsv_s = hyp.hsv_v = 0.0
+            if self.modal_channels == 7:
+                hyp.hsv_h = hyp.hsv_s = hyp.hsv_v = 0.0
             hyp.mosaic = hyp.mosaic if self.augment and not self.rect else 0.0
             hyp.mixup = hyp.mixup if self.augment and not self.rect else 0.0
             hyp.cutmix = hyp.cutmix if self.augment and not self.rect else 0.0
             transforms = v8_transforms(self, self.imgsz, hyp)
+            if self.modal_channels == 9:
+                import os
+                from ultralytics.data.multimodal_aug import MultimodalNoiseAug, MultimodalRareCopyPaste
+
+                # Synchronized 3-modal rare-class Copy-Paste (disabled automatically when close_mosaic sets mosaic=0)
+                cp_p = float(os.environ.get("MMD_RARE_CP_P", "0.55"))
+                if hyp.mosaic > 0.0 and cp_p > 0.0 and os.environ.get("MMD_DISABLE_RARE_CP", "0") != "1":
+                    transforms.insert(1, MultimodalRareCopyPaste(self, p=cp_p, max_paste=3))
+                # Modality-noise & parallax augmentation (kept active at lower strength or full strength during train)
+                noise_mult = float(os.environ.get("MMD_NOISE_SCALE", "1.0"))
+                p_drop_rgb_cfg = float(os.environ.get("MMD_DROP_RGB", "0.0"))
+                if (noise_mult > 0.0 or p_drop_rgb_cfg > 0.0) and os.environ.get("MMD_DISABLE_MOD_NOISE", "0") != "1":
+                    scale = (1.0 if hyp.mosaic > 0.0 else 0.5) * noise_mult
+                    rgb_drop_eff = p_drop_rgb_cfg * (1.0 if hyp.mosaic > 0.0 else 0.35)
+                    transforms.append(
+                        MultimodalNoiseAug(
+                            p_ir_shift=0.35 * scale,
+                            max_ir_shift=max(4, int(round(10 * self.imgsz / 1024))),
+                            p_ir_gain=0.50 * scale,
+                            p_depth_noise=0.35 * scale,
+                            p_drop_ir=0.10 * scale,
+                            p_drop_depth=0.10 * scale,
+                            p_degrade_rgb=0.18 * scale,
+                            p_drop_rgb=rgb_drop_eff,
+                        )
+                    )
         else:
             transforms = Compose([LetterBox(new_shape=(self.imgsz, self.imgsz), scaleup=False)])
 

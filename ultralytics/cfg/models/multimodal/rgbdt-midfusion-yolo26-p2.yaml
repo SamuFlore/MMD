@@ -1,0 +1,76 @@
+# Multimodal RGB + Infrared + Depth3 Mid-Level Quality-Gated Fusion YOLO26 (End-to-End, P2-P5)
+# Input: 9 channels = RGB(0:3) + IR(3:6) + Depth3(6:9: inv_lin, inv_log, valid_mask)
+# Usage: pass scale suffix in filename, e.g. rgbdt-midfusion-yolo26m-p2.yaml / rgbdt-midfusion-yolo26l-p2.yaml
+
+nc: 12
+ch: 9
+end2end: True
+reg_max: 1
+scales:
+  n: [0.50, 0.25, 1024]
+  s: [0.50, 0.50, 1024]
+  m: [0.50, 1.00, 512]
+  l: [1.00, 1.00, 512]
+  x: [1.00, 1.50, 512]
+
+backbone:
+  - [-1, 1, ModalInput, []]              # 0: raw 9-ch anchor
+
+  # --- Stream 1: Full COCO-pretrained RGB Backbone (layers 2..12 <-> yolo26 0..10) ---
+  - [0, 1, ModalSlice, [0, 3]]           # 1: RGB (3ch)
+  - [-1, 1, Conv, [64, 3, 2]]            # 2: RGB P1/2
+  - [-1, 1, Conv, [128, 3, 2]]           # 3: RGB P2/4
+  - [-1, 2, C3k2, [256, False, 0.25]]    # 4: RGB P2
+  - [-1, 1, Conv, [256, 3, 2]]           # 5: RGB P3/8
+  - [-1, 2, C3k2, [512, False, 0.25]]    # 6: RGB P3
+  - [-1, 1, Conv, [512, 3, 2]]           # 7: RGB P4/16
+  - [-1, 2, C3k2, [512, True]]           # 8: RGB P4
+  - [-1, 1, Conv, [1024, 3, 2]]          # 9: RGB P5/32
+  - [-1, 2, C3k2, [1024, True]]          # 10: RGB P5
+  - [-1, 1, SPPF, [1024, 5, 3, True]]    # 11: RGB SPPF
+  - [-1, 2, C2PSA, [1024]]               # 12: RGB P5_attn
+
+  # --- Stream 2: Lightweight Auxiliary IR + Depth3 Encoder (layers 13..22) ---
+  - [0, 1, AuxModalStem, [64, 3, 2]]     # 13: Aux P1/2
+  - [-1, 1, Conv, [128, 3, 2]]           # 14: Aux P2/4
+  - [-1, 1, C3k2, [256, False, 0.25]]    # 15: Aux P2
+  - [-1, 1, Conv, [256, 3, 2]]           # 16: Aux P3/8
+  - [-1, 1, C3k2, [512, False, 0.25]]    # 17: Aux P3
+  - [-1, 1, Conv, [512, 3, 2]]           # 18: Aux P4/16
+  - [-1, 1, C3k2, [512, True]]           # 19: Aux P4
+  - [-1, 1, Conv, [1024, 3, 2]]          # 20: Aux P5/32
+  - [-1, 1, C3k2, [1024, True]]          # 21: Aux P5
+  - [-1, 1, SPPF, [1024, 5, 3, True]]    # 22: Aux P5_sppf
+
+  # --- Multi-Scale Quality-Gated Parallax-Aligned Fusion (P2, P3, P4, P5) ---
+  - [[4, 15, 0], 1, CMGFuse, []]         # 23: Fused P2/4
+  - [[6, 17, 0], 1, CMGFuse, []]         # 24: Fused P3/8
+  - [[8, 19, 0], 1, CMGFuse, []]         # 25: Fused P4/16
+  - [[12, 22, 0], 1, CMGFuse, []]        # 26: Fused P5/32
+
+head:
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]  # 27
+  - [[-1, 25], 1, Concat, [1]]                  # 28: cat Fused P4
+  - [-1, 2, C3k2, [512, True]]                  # 29: FPN P4
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]  # 30
+  - [[-1, 24], 1, Concat, [1]]                  # 31: cat Fused P3
+  - [-1, 2, C3k2, [256, True]]                  # 32: FPN P3
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]  # 33
+  - [[-1, 23], 1, Concat, [1]]                  # 34: cat Fused P2
+  - [-1, 2, C3k2, [128, True]]                  # 35: PAN P2/4 (xsmall)
+
+  - [-1, 1, Conv, [128, 3, 2]]                  # 36
+  - [[-1, 32], 1, Concat, [1]]                  # 37: cat FPN P3
+  - [-1, 2, C3k2, [256, True]]                  # 38: PAN P3/8 (small)
+
+  - [-1, 1, Conv, [256, 3, 2]]                  # 39
+  - [[-1, 29], 1, Concat, [1]]                  # 40: cat FPN P4
+  - [-1, 2, C3k2, [512, True]]                  # 41: PAN P4/16 (medium)
+
+  - [-1, 1, Conv, [512, 3, 2]]                  # 42
+  - [[-1, 26], 1, Concat, [1]]                  # 43: cat Fused P5
+  - [-1, 1, C3k2, [1024, True, 0.5, True]]      # 44: PAN P5/32 (large)
+
+  - [[35, 38, 41, 44], 1, Detect, [nc]]         # 45: Detect(P2, P3, P4, P5)

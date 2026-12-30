@@ -1,0 +1,61 @@
+# Lightweight High-Pretrained Multimodal RGB + IR + Depth3 RT-DETR-L (Transformer, P3-P5)
+# Input: 9 channels = RGB(0:3) + IR(3:6) + Depth3(6:9: inv_lin, inv_log, valid_mask)
+# Design: 100% COCO-pretrained HGNetv2 RGB backbone + AIFI Transformer + HybridEncoder + RTDETRDecoder,
+#         fused with a lightweight IR+Depth3 aux branch via 256-ch parallax-aligned CMGFuse at P3, P4, P5.
+
+nc: 12
+ch: 9
+scales:
+  l: [1.00, 1.00, 1024]
+
+backbone:
+  - [-1, 1, ModalInput, []]                               # 0: raw 9-ch anchor
+
+  # --- Stream 1: 100% COCO-pretrained HGNetv2 RGB Backbone (2..11 <-> rtdetr-l 0..9) ---
+  - [0, 1, ModalSlice, [0, 3]]                            # 1: RGB (3ch)
+  - [-1, 1, HGStem, [32, 48]]                             # 2 (src 0): P2/4
+  - [-1, 6, HGBlock, [48, 128, 3]]                        # 3 (src 1): stage 1
+  - [-1, 1, DWConv, [128, 3, 2, 1, False]]                # 4 (src 2): P3/8
+  - [-1, 6, HGBlock, [96, 512, 3]]                        # 5 (src 3): RGB P3 (512ch)
+  - [-1, 1, DWConv, [512, 3, 2, 1, False]]                # 6 (src 4): P4/16
+  - [-1, 6, HGBlock, [192, 1024, 5, True, False]]         # 7 (src 5)
+  - [-1, 6, HGBlock, [192, 1024, 5, True, True]]          # 8 (src 6)
+  - [-1, 6, HGBlock, [192, 1024, 5, True, True]]          # 9 (src 7): RGB P4 (1024ch)
+  - [-1, 1, DWConv, [1024, 3, 2, 1, False]]               # 10 (src 8): P5/32
+  - [-1, 6, HGBlock, [384, 2048, 5, True, False]]         # 11 (src 9): RGB P5 (2048ch)
+
+  # --- Stream 2: Ultra-Lightweight IR + Depth3 Aux Branch (12..16) ---
+  - [0, 1, AuxModalStem, [64, 3, 2]]                      # 12: Aux P1/2
+  - [-1, 1, Conv, [128, 3, 2]]                            # 13: Aux P2/4
+  - [-1, 1, Conv, [256, 3, 2]]                            # 14: Aux P3/8 (256ch)
+  - [-1, 1, Conv, [256, 3, 2]]                            # 15: Aux P4/16 (256ch)
+  - [-1, 1, Conv, [256, 3, 2]]                            # 16: Aux P5/32 (256ch)
+
+head:
+  - [11, 1, Conv, [256, 1, 1, None, 1, 1, False]]         # 17 (src 10): RGB P5 -> 256
+  - [[17, 16, 0], 1, CMGFuse, []]                         # 18: Fused P5 (256ch)
+  - [-1, 1, AIFI, [1024, 8]]                              # 19 (src 11): Transformer Encoder on Fused P5
+  - [-1, 1, Conv, [256, 1, 1]]                            # 20 (src 12): Y5
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]            # 21 (src 13)
+  - [9, 1, Conv, [256, 1, 1, None, 1, 1, False]]          # 22 (src 14): RGB P4 -> 256
+  - [[22, 15, 0], 1, CMGFuse, []]                         # 23: Fused P4 (256ch)
+  - [[21, 23], 1, Concat, [1]]                            # 24 (src 15)
+  - [-1, 3, RepC3, [256]]                                 # 25 (src 16)
+  - [-1, 1, Conv, [256, 1, 1]]                            # 26 (src 17): Y4
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]            # 27 (src 18)
+  - [5, 1, Conv, [256, 1, 1, None, 1, 1, False]]          # 28 (src 19): RGB P3 -> 256
+  - [[28, 14, 0], 1, CMGFuse, []]                         # 29: Fused P3 (256ch)
+  - [[27, 29], 1, Concat, [1]]                            # 30 (src 20)
+  - [-1, 3, RepC3, [256]]                                 # 31 (src 21): X3
+
+  - [-1, 1, Conv, [256, 3, 2]]                            # 32 (src 22)
+  - [[-1, 26], 1, Concat, [1]]                            # 33 (src 23): cat Y4
+  - [-1, 3, RepC3, [256]]                                 # 34 (src 24): F4
+
+  - [-1, 1, Conv, [256, 3, 2]]                            # 35 (src 25)
+  - [[-1, 20], 1, Concat, [1]]                            # 36 (src 26): cat Y5
+  - [-1, 3, RepC3, [256]]                                 # 37 (src 27): F5
+
+  - [[31, 34, 37], 1, RTDETRDecoder, [nc]]                # 38 (src 28): RTDETRDecoder(P3, P4, P5)

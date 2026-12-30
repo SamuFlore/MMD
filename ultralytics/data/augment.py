@@ -646,6 +646,8 @@ class Mosaic(BaseMixTransform):
             # Place img in img4
             if i == 0:  # top left
                 img4 = np.full((s * 2, s * 2, img.shape[2]), 114, dtype=np.uint8)  # base image with 4 tiles
+                if img.shape[2] == 9:
+                    img4[..., 3:] = 0  # IR & Depth invalid/border pixels stay 0
                 x1a, y1a, x2a, y2a = max(xc - w, 0), max(yc - h, 0), xc, yc  # xmin, ymin, xmax, ymax (large image)
                 x1b, y1b, x2b, y2b = w - (x2a - x1a), h - (y2a - y1a), w, h  # xmin, ymin, xmax, ymax (small image)
             elif i == 1:  # top right
@@ -1120,11 +1122,12 @@ class RandomPerspective:
             # OpenCV border scalars support at most four channels; share one transform across all bands.
             bands = [img[..., i : i + 3] for i in range(0, img.shape[2], 3)]
             warped = []
-            for band in bands:
+            for b_idx, band in enumerate(bands):
+                bval = (0, 0, 0) if (img.shape[2] == 9 and b_idx >= 1) else (114, 114, 114)
                 if self.perspective:
-                    band = cv2.warpPerspective(band, M, dsize=self.size, borderValue=(114, 114, 114))
+                    band = cv2.warpPerspective(band, M, dsize=self.size, borderValue=bval)
                 else:
-                    band = cv2.warpAffine(band, M[:2], dsize=self.size, borderValue=(114, 114, 114))
+                    band = cv2.warpAffine(band, M[:2], dsize=self.size, borderValue=bval)
                 warped.append(band[..., None] if band.ndim == 2 else band)
             img = np.concatenate(warped, axis=2)
             if img.ndim == 2:
@@ -1415,10 +1418,11 @@ class RandomHSV:
             >>> augmented_img = labels["img"]
         """
         img = labels["img"]
-        if img.shape[-1] != 3:  # only apply to RGB images
+        if img.shape[-1] not in (3, 9):  # apply to RGB images, or RGB band (0:3) of 9-ch multimodal images
             return labels
         if self.hgain or self.sgain or self.vgain:
-            dtype = img.dtype  # uint8
+            rgb = img[..., :3] if img.shape[-1] == 9 else img
+            dtype = rgb.dtype  # uint8
 
             r = np.random.uniform(-1, 1, 3) * [self.hgain, self.sgain, self.vgain]  # random gains
             x = np.arange(0, 256, dtype=r.dtype)
@@ -1428,9 +1432,12 @@ class RandomHSV:
             lut_val = np.clip(x * (r[2] + 1), 0, 255).astype(dtype)
             lut_sat[0] = 0  # prevent pure white changing color, introduced in 8.3.79
 
-            hue, sat, val = cv2.split(cv2.cvtColor(img, cv2.COLOR_BGR2HSV))
+            hue, sat, val = cv2.split(cv2.cvtColor(rgb, cv2.COLOR_BGR2HSV))
             im_hsv = cv2.merge((cv2.LUT(hue, lut_hue), cv2.LUT(sat, lut_sat), cv2.LUT(val, lut_val)))
-            cv2.cvtColor(im_hsv, cv2.COLOR_HSV2BGR, dst=img)  # no return needed
+            if img.shape[-1] == 9:
+                img[..., :3] = cv2.cvtColor(im_hsv, cv2.COLOR_HSV2BGR)
+            else:
+                cv2.cvtColor(im_hsv, cv2.COLOR_HSV2BGR, dst=img)  # no return needed
         return labels
 
 
@@ -1644,6 +1651,8 @@ class LetterBox:
             )
         else:  # multispectral
             pad_img = np.full((h + top + bottom, w + left + right, c), fill_value=self.padding_value, dtype=img.dtype)
+            if c == 9:
+                pad_img[..., 3:] = 0  # keep IR & Depth borders explicitly 0 (invalid)
             pad_img[top : top + h, left : left + w] = img
             img = pad_img
 
@@ -2142,7 +2151,16 @@ class Format:
         if len(img.shape) < 3:
             img = img[..., None]
         img = img.transpose(2, 0, 1)
-        img = np.ascontiguousarray(img[::-1] if random.uniform(0, 1) > self.bgr and img.shape[0] == 3 else img)
+        if img.shape[0] == 3 and random.uniform(0, 1) > self.bgr:
+            img = np.ascontiguousarray(img[::-1])
+        elif img.shape[0] == 9:
+            # Convert visible (0:3) and infrared (3:6) from OpenCV BGR to RGB for COCO-pretrained backbones;
+            # keep Depth3 (6:9: inv_lin, inv_log, valid_mask) order unchanged.
+            img = np.ascontiguousarray(img)
+            img[0:3] = img[2::-1].copy()
+            img[3:6] = img[5:2:-1].copy()
+        else:
+            img = np.ascontiguousarray(img)
         img = torch.from_numpy(img)
         return img
 
